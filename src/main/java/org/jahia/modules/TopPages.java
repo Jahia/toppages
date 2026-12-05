@@ -10,6 +10,7 @@ import org.jahia.modules.utils.HttpClientUtil;
 import org.jahia.modules.utils.SafeText;
 import org.jahia.modules.utils.SafeUrls;
 import org.jahia.services.content.JCRNodeWrapper;
+import org.jahia.services.content.decorator.JCRSiteNode;
 import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
@@ -62,6 +63,10 @@ public class TopPages {
 
     private static final String EMPTY_RESULT = "{\"" + F_TOPPAGES + "\":[]}";
 
+    /** Upper bounds of nMonths and numberOfResults, matching the ranges in definitions.cnd. */
+    static final long MAX_MONTHS = 24;
+    static final long MAX_RESULTS = 100;
+
 
     /**
      * Get pages stats from awstats and update the statsPages map, if a page exists, the view count will be aggregated
@@ -69,11 +74,13 @@ public class TopPages {
      *
      * @param numberOfResults number of items(pages) to get from the awstats report
      * @param uriBuilder      type of report from the jahiaSites map (academy, store, documentation)
+     * @param titleHosts      lower-case hosts whose pages are read for their title when titleFromHTML is set;
+     *                        the title of any other row comes from its link
      * @param errorMessages   collects the messages shown to the editor; never shared between calls
      */
     public void getPages(long numberOfResults, HttpClientUtil httpclient, URIBuilder uriBuilder,
                          Map<String, AWStatsPage> statsPagesMap, boolean titleFromHTML, String titleSeparator,
-                         JSONArray errorMessages) {
+                         Set<String> titleHosts, JSONArray errorMessages) {
 
         String html = httpclient.getHtmlPage(uriBuilder);
         if (StringUtils.isEmpty(html)) {
@@ -98,7 +105,7 @@ public class TopPages {
                 Element viewCountsCol = row.select("td:nth-child(2)").first();
                 String viewCountHtml = viewCountsCol.html().replace(",", ""); //remove comma
                 int viewCounts = Integer.parseInt(viewCountHtml);
-                String title = titleFromHTML
+                String title = titleFromHTML && SafeUrls.hasHostIn(linkHref, titleHosts)
                         ? readTitleFromPage(httpclient, linkHref, titleSeparator)
                         : getTitleFromLink(linkHref);
 
@@ -157,48 +164,57 @@ public class TopPages {
      * @param numberOfResults: number of results to retrieve
      * @param uri:             uri of the awstats to get the pages for
      * @param nMonths:         the number of past months
+     * @param configuredHosts: lower-case hosts of the report configurations and of the site
      * @param errorMessages:   collects the messages shown to the editor; never shared between calls
      */
-    private JSONObject getTopPagesForNMonths(long numberOfResults, URIBuilder uri, long nMonths,
-                                             boolean titleFromHTML, String titleSepartor, JSONArray errorMessages) {
+    JSONObject getTopPagesForNMonths(long numberOfResults, URIBuilder uri, long nMonths,
+                                     boolean titleFromHTML, String titleSepartor, Set<String> configuredHosts,
+                                     JSONArray errorMessages) {
 
+        long months = bounded(nMonths, MAX_MONTHS);
+        long results = bounded(numberOfResults, MAX_RESULTS);
         JSONObject result = null;
         // The client owns a pooled connection manager, so it is closed as soon as the report is read.
-        try (HttpClientUtil httpClientUtil = new HttpClientUtil()) {
+        try (HttpClientUtil httpClientUtil = newClient(configuredHosts)) {
             if (!httpClientUtil.testConnection(uri)) {
                 errorMessages.put(httpClientUtil.getErrorMessage());
 
                 return null;
             }
-            // Start from current year and month
-            int year = Calendar.getInstance().get(Calendar.YEAR);
-            int month = Calendar.getInstance().get(Calendar.MONTH);
+            // Start from the current month and step back one month per report
+            Calendar period = Calendar.getInstance();
 
             Map<String, AWStatsPage> resultMap = new HashMap<>();
-            while (nMonths-- > 0) {
-                uri.setParameter("year", String.valueOf(year));
-                uri.setParameter("month", String.valueOf(month + 1)); //months starts at 0 in java Calendar
+            for (long i = 0; i < months; i++) {
+                uri.setParameter("year", String.valueOf(period.get(Calendar.YEAR)));
+                uri.setParameter("month", String.valueOf(period.get(Calendar.MONTH) + 1)); //months starts at 0 in java Calendar
 
-                getPages(numberOfResults, httpClientUtil, uri, resultMap, titleFromHTML, titleSepartor, errorMessages);
+                getPages(results, httpClientUtil, uri, resultMap, titleFromHTML, titleSepartor, configuredHosts,
+                        errorMessages);
 
-                //previous month
-                Calendar calNow = Calendar.getInstance();
-                calNow.add(Calendar.MONTH, -1);
-                year = calNow.get(Calendar.YEAR);
-                month = calNow.get(Calendar.MONTH);
-
+                period.add(Calendar.MONTH, -1);
             }
             // Sort the result
             List<AWStatsPage> pagesList = new ArrayList<>(resultMap.values());
             Collections.sort(pagesList, Collections.<AWStatsPage>reverseOrder());
 
-            result = buildJsonResult(pagesList, numberOfResults, errorMessages);
+            result = buildJsonResult(pagesList, results, errorMessages);
         } catch (IOException e) {
             // Thrown by the close() of the resource above, once the result is already built.
             logger.warn("Unable to close the http client", e);
         }
 
         return result;
+    }
+
+    /** The outbound client of one update. */
+    HttpClientUtil newClient(Set<String> configuredHosts) {
+        return new HttpClientUtil(configuredHosts);
+    }
+
+    /** @return {@code value} brought into the range 1..max */
+    static long bounded(long value, long max) {
+        return Math.max(1, Math.min(value, max));
     }
 
     /**
@@ -344,12 +360,24 @@ public class TopPages {
 
             long nMonths = node.getProperty(P_NMONTHS).getLong();
             long numberOfResults = node.getProperty(P_NUMBEROFRESULST).getLong();
+
+            Set<String> reportHosts = reportHosts(configurationUtil);
+            Set<String> configuredHosts = new HashSet<>(reportHosts);
+            configuredHosts.addAll(siteHosts(node));
+
             // buildReportUrl returns null for a url the outbound allow-list refuses; the report is
             // then simply not fetched and the reason is recorded on the node for the editor.
-            URIBuilder uri = buildReportUrl(awStatsUrl, includeFilter, excludeFilter, errorMessages);
+            URIBuilder uri = null;
+            if (overRideConfig && !SafeUrls.hasHostIn(awStatsUrl, reportHosts)) {
+                logger.warn("The AWStats url of node {} does not use the host of a configured report", node.getPath());
+                errorMessages.put("Unable to connect to: the AWStats url must use the host of a configured report");
+            } else {
+                uri = buildReportUrl(awStatsUrl, includeFilter, excludeFilter, configuredHosts, errorMessages);
+            }
             JSONObject result = uri == null
                     ? null
-                    : getTopPagesForNMonths(numberOfResults, uri, nMonths, titleFromHtml, titleSeparator, errorMessages);
+                    : getTopPagesForNMonths(numberOfResults, uri, nMonths, titleFromHtml, titleSeparator,
+                    configuredHosts, errorMessages);
             if (result != null) {
                 node.setProperty(P_JSONRESULT, result.toString());
                 node.setProperty(P_LASTERROR, "");
@@ -363,6 +391,37 @@ public class TopPages {
         } catch (RepositoryException e) {
             logger.error("error updating top pages", e);
         }
+    }
+
+    /** @return the lower-case hosts of the report urls of every report configuration */
+    private Set<String> reportHosts(ConfigurationUtil configuration) {
+        Set<String> hosts = new HashSet<>();
+        for (SiteConfiguration config : configuration.getSiteConfigs()) {
+            String host = SafeUrls.hostOf(config.getReportUrl());
+            if (host != null) {
+                hosts.add(host);
+            }
+        }
+        return hosts;
+    }
+
+    /** @return the lower-case server names of the site the node belongs to */
+    private Set<String> siteHosts(JCRNodeWrapper node) {
+        Set<String> hosts = new HashSet<>();
+        try {
+            JCRSiteNode site = node.getResolveSite();
+            List<String> names = site == null ? null : site.getAllServerNames();
+            if (names != null) {
+                for (String name : names) {
+                    if (StringUtils.isNotBlank(name)) {
+                        hosts.add(name.trim().toLowerCase(Locale.ROOT));
+                    }
+                }
+            }
+        } catch (RepositoryException e) {
+            logger.debug("Unable to read the server names of the site of {}", node.getPath(), e);
+        }
+        return hosts;
     }
 
     /**
@@ -397,14 +456,15 @@ public class TopPages {
      * @param awStatsUrl
      * @param includeFilter
      * @param excludeFilter
+     * @param configuredHosts lower-case hosts of the report configurations and of the site
      * @param errorMessages collects the reason when the url is refused
      * @return the builder, or null when the url is unusable
      */
     private URIBuilder buildReportUrl(String awStatsUrl, String includeFilter, String excludeFilter,
-                                      JSONArray errorMessages) {
+                                      Set<String> configuredHosts, JSONArray errorMessages) {
         try {
             URIBuilder builder = new URIBuilder(awStatsUrl);
-            Optional<String> rejection = SafeUrls.validate(builder.build());
+            Optional<String> rejection = SafeUrls.validate(builder.build(), configuredHosts);
             if (rejection.isPresent()) {
                 logger.error("Refusing the configured AWStats url {}: {}", awStatsUrl, rejection.get());
                 errorMessages.put("Unable to connect to: " + rejection.get());
