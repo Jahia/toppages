@@ -1,10 +1,14 @@
 package org.jahia.modules.utils;
 
+import org.apache.http.conn.DnsResolver;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.net.Inet4Address;
+import java.net.Inet6Address;
 import java.net.InetAddress;
 import java.net.URI;
+import java.net.URISyntaxException;
 import java.net.UnknownHostException;
 import java.util.Arrays;
 import java.util.Collections;
@@ -32,13 +36,13 @@ import java.util.regex.Pattern;
  *   <li>wildcard/any-local and multicast addresses.</li>
  * </ul>
  *
- * <p>Site-local (RFC 1918) addresses are deliberately <em>allowed</em>: AWStats is normally hosted
- * on an internal statistics host, so blocking private ranges would break the module's primary
- * legitimate use.
+ * <p>Private-network addresses ({@code 10/8}, {@code 172.16/12}, {@code 192.168/16},
+ * {@code 100.64/10} and {@code fc00::/7}) are reachable only through a configured host: AWStats is
+ * normally hosted on an internal statistics host, and the hosts of the report configurations an
+ * administrator saved are passed in as {@code configuredHosts}.
  *
- * <p>Caveat: the host is resolved here and resolved again by the HTTP client, so a DNS entry that
- * changes between the two calls is not covered. Preventing that requires pinning the resolved
- * address into the connection manager, which is out of scope for this guard.
+ * <p>The HTTP client applies the same rules again when it connects, through
+ * {@link #dnsResolver(Set)}, so the addresses it connects to are the ones that were checked.
  */
 public final class SafeUrls {
 
@@ -55,12 +59,23 @@ public final class SafeUrls {
     }
 
     /**
-     * Check a URI against the allow-list.
+     * Check a URI against the allow-list, with no configured host.
      *
      * @param uri the URI about to be fetched
      * @return an empty Optional when the URI may be fetched, otherwise the reason it was rejected
      */
     public static Optional<String> validate(URI uri) {
+        return validate(uri, Collections.<String>emptySet());
+    }
+
+    /**
+     * Check a URI against the allow-list.
+     *
+     * @param uri             the URI about to be fetched
+     * @param configuredHosts lower-case host names that may resolve to a private-network address
+     * @return an empty Optional when the URI may be fetched, otherwise the reason it was rejected
+     */
+    public static Optional<String> validate(URI uri, Set<String> configuredHosts) {
         if (uri == null) {
             return Optional.of("No URL supplied");
         }
@@ -75,22 +90,68 @@ public final class SafeUrls {
             return Optional.of("The URL has no host");
         }
 
+        try {
+            resolveAllowed(host, configuredHosts);
+        } catch (UnknownHostException e) {
+            logger.debug("Refused host {}", host, e);
+            return Optional.of(e.getMessage());
+        }
+
+        return Optional.empty();
+    }
+
+    /**
+     * A resolver for the HTTP client that only hands out addresses {@link #validate(URI, Set)}
+     * accepts for the same host.
+     */
+    public static DnsResolver dnsResolver(final Set<String> configuredHosts) {
+        return new DnsResolver() {
+            @Override
+            public InetAddress[] resolve(String host) throws UnknownHostException {
+                return resolveAllowed(host, configuredHosts);
+            }
+        };
+    }
+
+    /**
+     * @return the lower-case host of {@code url}, or null when it is not a URL with a host
+     */
+    public static String hostOf(String url) {
+        if (url == null) {
+            return null;
+        }
+        try {
+            String host = new URI(url.trim()).getHost();
+            return host == null || host.isEmpty() ? null : host.toLowerCase(Locale.ROOT);
+        } catch (URISyntaxException e) {
+            return null;
+        }
+    }
+
+    /**
+     * @return whether the host of {@code url} is one of {@code hosts}
+     */
+    public static boolean hasHostIn(String url, Set<String> hosts) {
+        String host = hostOf(url);
+        return host != null && hosts != null && hosts.contains(host);
+    }
+
+    private static InetAddress[] resolveAllowed(String host, Set<String> configuredHosts) throws UnknownHostException {
         final InetAddress[] addresses;
         try {
             addresses = InetAddress.getAllByName(host);
         } catch (UnknownHostException e) {
-            logger.debug("Unable to resolve host {}", host, e);
-            return Optional.of("Unable to resolve host: " + host);
+            throw new UnknownHostException("Unable to resolve host: " + host);
         }
 
+        boolean configured = configuredHosts != null && configuredHosts.contains(host.toLowerCase(Locale.ROOT));
         for (InetAddress address : addresses) {
-            if (isBlocked(address)) {
-                logger.warn("Rejected an outbound request to a blocked address: {} ({})", host, address.getHostAddress());
-                return Optional.of("The host " + host + " resolves to an address that is not allowed");
+            if (isBlocked(address) || (!configured && isPrivateNetwork(address))) {
+                logger.warn("Rejected an outbound request to {} ({})", host, address.getHostAddress());
+                throw new UnknownHostException("The host " + host + " resolves to an address that is not allowed");
             }
         }
-
-        return Optional.empty();
+        return addresses;
     }
 
     /**
@@ -106,5 +167,18 @@ public final class SafeUrls {
                 || address.isLinkLocalAddress()
                 || address.isAnyLocalAddress()
                 || address.isMulticastAddress();
+    }
+
+    private static boolean isPrivateNetwork(InetAddress address) {
+        byte[] bytes = address.getAddress();
+        if (address instanceof Inet4Address) {
+            int first = bytes[0] & 0xff;
+            int second = bytes[1] & 0xff;
+            return address.isSiteLocalAddress() || (first == 100 && second >= 64 && second <= 127);
+        }
+        if (address instanceof Inet6Address) {
+            return address.isSiteLocalAddress() || (bytes[0] & 0xfe) == 0xfc;
+        }
+        return false;
     }
 }

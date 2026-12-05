@@ -20,7 +20,10 @@ import java.net.URI;
 import java.net.URISyntaxException;
 import java.nio.charset.Charset;
 import java.nio.charset.StandardCharsets;
+import java.util.Collections;
+import java.util.HashSet;
 import java.util.Optional;
+import java.util.Set;
 
 /**
  * The single outbound HTTP entry point of the module.
@@ -53,9 +56,21 @@ public class HttpClientUtil implements Closeable {
 
     private String errorMessage = "";
     private final CloseableHttpClient httpClient;
+    private final Set<String> configuredHosts;
 
     public HttpClientUtil() {
-        this.httpClient = HttpClients.custom().setDefaultRequestConfig(REQUEST_CONFIG).build();
+        this(Collections.<String>emptySet());
+    }
+
+    /**
+     * @param configuredHosts lower-case hosts of the report configurations, see {@link SafeUrls}
+     */
+    public HttpClientUtil(Set<String> configuredHosts) {
+        this.configuredHosts = Collections.unmodifiableSet(new HashSet<>(configuredHosts));
+        this.httpClient = HttpClients.custom()
+                .setDefaultRequestConfig(REQUEST_CONFIG)
+                .setDnsResolver(SafeUrls.dnsResolver(this.configuredHosts))
+                .build();
     }
 
     /**
@@ -70,7 +85,7 @@ public class HttpClientUtil implements Closeable {
             return null;
         }
 
-        Optional<String> rejection = SafeUrls.validate(uri);
+        Optional<String> rejection = SafeUrls.validate(uri, configuredHosts);
         if (rejection.isPresent()) {
             this.errorMessage = rejection.get();
             logger.error("Refused to fetch {}: {}", uri, rejection.get());
@@ -111,7 +126,7 @@ public class HttpClientUtil implements Closeable {
             return false;
         }
 
-        Optional<String> rejection = SafeUrls.validate(uri);
+        Optional<String> rejection = SafeUrls.validate(uri, configuredHosts);
         if (rejection.isPresent()) {
             this.errorMessage = rejection.get();
             logger.error("Refused to connect to {}: {}", uri, rejection.get());

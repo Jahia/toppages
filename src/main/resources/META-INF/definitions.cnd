@@ -8,8 +8,8 @@
 [jtopmix:topPages] > jnt:content, jtopmix:JahiaTopPages, mix:title
  - jcr:title (string)
  - jahiaSite (string, choicelist[sitesConfigInitializer])
- - numberOfResults (long) = '5'
- - nMonths (string) = '3'
+ - numberOfResults (long) = '5' < '[1,100]'
+ - nMonths (string) = '3' < '([1-9]|1[0-9]|2[0-4])'
  - overrideConfig (boolean) = 'false'
  - awStatsUrl (string) = 'Global Configuration'
  - includeFilter (string) = 'Global Configuration'
